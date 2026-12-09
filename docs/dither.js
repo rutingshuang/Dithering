@@ -1275,10 +1275,40 @@ function lineRespMap(orig, tw, th) {
       }
     }
   }
-  const out = { resp, rgb, respLight, rgbLight, minL, minRGB, tw, th };
+  // 原分辨率响应图：M 是半径 3 的 max 滤波结果，(M-L) 就是未分格的暗谷响应。
+  // 供「原分辨率阈值 → 原分辨率清理 → 降采样」使用。
+  const hiResp = new Float32Array(np0);
+  for (let i = 0; i < np0; i++) hiResp[i] = M[i] - L[i];
+  const out = { resp, rgb, respLight, rgbLight, minL, minRGB, tw, th,
+                hiResp, ow, oh };
   if (LINE_CACHE.size > 3) LINE_CACHE.clear();
   LINE_CACHE.set(key, out);
   return out;
+}
+
+// 两步清理。
+// 第一步在**原分辨率**做阈值 + 清理：直接在目标尺寸上骨架化时，3×3 邻域等于
+// 9×9 原像素，相距不到 9 像素的两条边会被算法主动并成一条；在原分辨率上，
+// 能分辨的最小间距只有 1 像素。
+// 第二步把结果按格 OR 降采样到目标尺寸，再骨架化一次：OR 取样加斜线台阶会把
+// 1 像素骨架摊成 1~2 格宽，再收一次才能稳定在单格。降采样用 OR 而不是平均，
+// 所以线不会因为取样而变淡或加粗。对角保持 8-连通（不做四邻域补点，补点要
+// 每个转折多占一格，线会明显变粗）。
+function lineMaskAtHiRes(lm, thr, tw, th) {
+  const ow = lm.ow, oh = lm.oh, n0 = ow * oh;
+  const hi = new Uint8Array(n0);
+  for (let i = 0; i < n0; i++) hi[i] = (lm.hiResp[i] >= thr) ? 1 : 0;
+  const cleaned = cleanLineMask(hi, ow, oh);
+  const out = new Uint8Array(tw * th);
+  const fx = ow / tw, fy = oh / th;
+  for (let y = 0; y < oh; y++) {
+    const ty = Math.min(th - 1, (y / fy) | 0);
+    for (let x = 0; x < ow; x++) {
+      if (!cleaned[y * ow + x]) continue;
+      out[ty * tw + Math.min(tw - 1, (x / fx) | 0)] = 1;
+    }
+  }
+  return thinMask(out, tw, th, 60);
 }
 
 // 整图二维误差扩散。结果只作为「ed 方法」像素的贴图来源：
@@ -1584,11 +1614,15 @@ function projectionDither(img, palette, D, opts) {
     let cleanMask = null;
     // 「整片暗部」是风格化的整块纯色，骨架化会把它收成细线，效果很糟 —— 该模式不做清理
     if (opts.lineClean && !dark) {
-      const raw = new Uint8Array(npix);
-      for (let p = 0; p < npix; p++) {
-        raw[p] = (dark ? (lm.minL[p] < thr) : (lm.resp[p] >= thr)) ? 1 : 0;
+      if (!dark && lm.hiResp && lm.ow) {
+        cleanMask = lineMaskAtHiRes(lm, thr, width, height);
+      } else {
+        const raw = new Uint8Array(npix);
+        for (let p = 0; p < npix; p++) {
+          raw[p] = (dark ? (lm.minL[p] < thr) : (lm.resp[p] >= thr)) ? 1 : 0;
+        }
+        cleanMask = cleanLineMask(raw, width, height);
       }
-      cleanMask = cleanLineMask(raw, width, height);
     }
     const light = opts.lineDir === 'light';          // 反相：抓比周围亮的线
     const RESPMAP = light ? lm.respLight : lm.resp;
@@ -1752,9 +1786,13 @@ function applyLineOverlay(res, palette, opts) {
 
   let lineFinal = null;
   if (lineOn) {
-    const raw = new Uint8Array(npix);
-    for (let p = 0; p < npix; p++) raw[p] = (RESPMAP[p] >= thr) ? 1 : 0;
-    lineFinal = opts.lineClean ? cleanLineMask(raw, width, height) : raw;
+    if (opts.lineClean && !light && lm.hiResp && lm.ow) {
+      lineFinal = lineMaskAtHiRes(lm, thr, width, height);
+    } else {
+      const raw = new Uint8Array(npix);
+      for (let p = 0; p < npix; p++) raw[p] = (RESPMAP[p] >= thr) ? 1 : 0;
+      lineFinal = opts.lineClean ? cleanLineMask(raw, width, height) : raw;
+    }
   }
   let darkMask = null;
   if (darkOn) {
