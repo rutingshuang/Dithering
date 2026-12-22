@@ -11,7 +11,7 @@
 // 时间戳 query 强拉一次外壳（query 变了必然绕开缓存）。同一个 build 只重试一次，
 // 免得服务器仍返回旧 HTML 时来回跳。改完 index.html 记得两处一起递增。
 // ------------------------------------------------------------
-const SHELL_BUILD = '12';
+const SHELL_BUILD = '13';
 (function healStaleShell() {
   if (window.__DITHER_SHELL__ === SHELL_BUILD) return;
   try {
@@ -166,6 +166,8 @@ function gatherOpts() {
       // 混合跨度上限：和重心混合同一套语义（顶点 RGB 亮度跨度超过它就退回单一近色），
       // 只是分层投影的混合顶点来自每一层的调色板聚类结果
       mixSpan: Math.max(0, Math.min(60, +($('projMixSpan') || {}).value || 0)),
+      autoGrid: !!($('projAutoGrid') && $('projAutoGrid').checked),
+      autoGridTol: +($('projAutoGridTol') || {}).value || 0,
       ...lo,
       black: Math.min(black, white - 0.02),
       white: Math.max(white, black + 0.02),
@@ -601,6 +603,90 @@ const LINE_LEVELS = {
   4: { keep: 1, mode: 'dark', thresh: 60, mix: 0.00 },
 };
 
+// ---------- 投影完成后：逐色自动选抖动网格（纯色 / 2×2 / 4×4） ----------
+// 对每个颜色槽，把该网格下「能表达的期望色」和投影色比 ΔE：
+//   纯色  = 板内最近色
+//   2×2/4×4 = 混色配方按阈值矩阵的级数（4 级 / 16 级）量化后的平均色
+// 网格越小越简单，允许它比最优差多少（ΔE 绝对量）—— 越小越严格。
+// 曾经用比值 q=最优/候选（0.90 / 0.95），但三个候选的 ΔE 中位数是 1.1 / 4.5 / 12.5
+// 这种量级，q 永远够不着阈值 → 实际全选 4×4。现在用绝对容差，滑块
+// 「网格简化倾向」0..100 线性映射到下面这组基准（100 = 全量）：
+//   50 → solid 4.0 / two 6.0（577 槽实测 ≈ 12% / 64% / 24%）
+//  100 → solid 8.0 / two 12.0（32% / 65% / 3%）
+// 注意 solid 的容差必须比 2×2 小：否则纯色会先被选走，滑块从 4×4 直接跳到纯色，
+// 中间的 2×2 没有过渡（上一版 12/4 就是这样）。
+const AUTO_GRID_TOL_BASE = { solid: 8.0, two: 12.0 };
+
+function autoGridDE(a, b) {
+  const la = rgbToLab(a), lb = rgbToLab(b);
+  return Math.hypot(la[0] - lb[0], la[1] - lb[1], la[2] - lb[2]);
+}
+
+// 混色配方在 m×m 阈值矩阵下能达到的平均色
+function autoGridExpected(mx, palette, m) {
+  const n = m * m;
+  let acc = 0, cum = 0, r = 0, g = 0, b = 0;
+  for (let i = 0; i < mx.w.length; i++) {
+    acc += mx.w[i];
+    const cnt = Math.round(acc * n) - Math.round(cum * n);
+    cum = acc;
+    const pc = palette[mx.idx[i]] || [0, 0, 0];
+    r += pc[0] * cnt; g += pc[1] * cnt; b += pc[2] * cnt;
+  }
+  return [r / n, g / n, b / n];
+}
+
+function autoGridErr(sv, c, matName, palette, mixK, mvOf) {
+  const probe = Object.assign({}, sv, { method: 'mix', matrixAuto: false, matrix: matName });
+  const st = slotState(probe, palette, D, mvOf, 1, 'slot', mixK, matName);
+  if (!st.mx || !st.mx.idx || !st.mx.idx.length) return Infinity;
+  const m = st.mv ? st.mv.m : 4;
+  return autoGridDE(c, autoGridExpected(st.mx, palette, m));
+}
+
+function applyAutoGrid() {
+  const cb = $('projAutoGrid');
+  if (!ED.plan) return;
+  if (!cb || !cb.checked) {
+    // 关掉时把上一轮自动改过的槽恢复成默认（mix + 跟随全局面板）
+    for (const bi in ED.slots) {
+      for (const sv of (ED.slots[bi] || [])) {
+        if (sv.autoGrid) { delete sv.autoGrid; sv.method = 'mix'; sv.matrixAuto = true; }
+      }
+    }
+    return;
+  }
+  const palette = getSelectedPalette();
+  if (!palette || !palette.length) return;
+  const base = (($('projMatrix') || {}).value || 'bayer4').replace(/\d+$/, '');
+  const m4 = DITHER_MATRICES[base + '4'] ? base + '4' : 'bayer4';
+  const m2 = DITHER_MATRICES[base + '2'] ? base + '2' : 'bayer2';
+  const mvOf = (name, strength) => matrixVals(DITHER_MATRICES[name] || DITHER_MATRICES.bayer4, strength ?? 0);
+  const mixK = Math.max(2, Math.min(4, +($('projMixColors') || {}).value || 4));
+  const tolEl = $('projAutoGridTol');
+  const tolK = (tolEl ? Math.max(0, Math.min(100, +tolEl.value || 0)) : 50) / 100;
+  const tolS = AUTO_GRID_TOL_BASE.solid * tolK, tol2 = AUTO_GRID_TOL_BASE.two * tolK;
+  for (const bi in ED.slots) {
+    const band = ED.plan.bands[bi], list = ED.slots[bi];
+    if (!band || !list) continue;
+    for (let j = 0; j < list.length; j++) {
+      const sv = list[j], c = band.projRGB[j];
+      if (!c) continue;
+      const e4 = autoGridErr(sv, c, m4, palette, mixK, mvOf);
+      const e2 = autoGridErr(sv, c, m2, palette, mixK, mvOf);
+      const eS = autoGridDE(c, palette[nearestRGBIdx(c, palette)]);
+      const best = Math.min(e4, e2, eS);
+      if (eS - best <= tolS) {
+        sv.method = 'direct'; sv.autoGrid = 'solid';
+      } else if (e2 - best <= tol2) {
+        sv.method = 'mix'; sv.matrixAuto = false; sv.matrix = m2; sv.autoGrid = '2';
+      } else {
+        sv.method = 'mix'; sv.matrixAuto = false; sv.matrix = m4; sv.autoGrid = '4';
+      }
+    }
+  }
+}
+
 function buildPlan(opts, keepEdges) {
   ensureBaryData();
   const [tw, th] = computeTarget(srcData.width, srcData.height);
@@ -673,6 +759,9 @@ function buildPlan(opts, keepEdges) {
       ED.lastSlotOfBand = {};
     }
   }
+
+  // 投影完成之后：逐色自动选抖动网格
+  applyAutoGrid();
 
   if (ED.forceBand && ED.forceBand.length !== plan.npix) ED.forceBand = null;
   if (ED.labels) {
@@ -2000,6 +2089,21 @@ function paramDebounced() {
   onEl(id, 'change', onParamChange);
 });
 onEl('projMatrixSize', 'change', () => { fillMatrixSelect($('projMatrix'), $('projMatrixSize').value); onParamChange(); });
+onEl('projAutoGridTol', 'input', () => {
+  if ($('projAutoGridTolVal')) $('projAutoGridTolVal').textContent = $('projAutoGridTol').value;
+});
+onEl('projAutoGridTol', 'change', () => { onParamChange(); });
+onEl('projAutoGrid', 'change', () => {
+  if (!$('projAutoGrid').checked) {
+    // 关掉前先把自动改过的槽恢复（要在 rebuild 之前，否则 keep 会把旧值抄回来）
+    for (const bi in ED.slots) {
+      for (const sv of (ED.slots[bi] || [])) {
+        if (sv.autoGrid) { delete sv.autoGrid; sv.method = 'mix'; sv.matrixAuto = true; }
+      }
+    }
+  }
+  onParamChange();
+});
 // 重心混合原本固定 4×4，2×2 只有 4 级阈值：颗粒更粗、色差更大，属于风格取舍
 onEl('baryMatrixSize', 'change', () => {
   fillMatrixSelect($('baryMatrix'), $('baryMatrixSize').value);
@@ -2664,7 +2768,7 @@ document.querySelectorAll('.tab').forEach(btn => {
   document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
 })();
 
-const I18N_EN = {"图像抖动": "Image Dither", "汉字像素图": "Text Pixels", "图像": "Image", "输出尺寸": "Output Size", "抖动方法": "Dither Method", "分层投影混色": "Layered Projection", "直接投影": "Direct Project", "重心混合": "Barycentric Mix", "有序抖动": "Ordered Dither", "误差扩散": "Error Diffusion", "色彩空间": "Color Space", "阈值矩阵": "Threshold Matrix", "扩散核": "Diffusion Kernel", "层数": "Bands", "每层色数": "Colors / Band", "每色用几个板内色混合": "Palette Colors / Mix", "4 色": "4 Colors", "3 色": "3 Colors", "2 色": "2 Colors", "分层依据": "Band Split", "绝对明度": "Absolute Luma", "自适应等频": "Adaptive Quantile", "线稿保护": "Line Keep", "关": "Off", "弱": "Weak", "中": "Medium", "强": "Strong", "整片暗部": "Solid Dark", "线稿清理": "Line Cleanup", "开": "On", "全选": "Select All", "全不选": "Select None", "选免费": "Free Only", "选付费": "Paid Only", "成品": "Result", "原色": "Source", "投影色": "Projection", "抖动色": "Dithered", "适应": "Fit", "进入分层编辑器": "Open Editor", "退出编辑器": "Close Editor", "处理": "Process", "下载结果": "Download", "阈值…": "Threshold…", "色阶": "Levels", "调整…": "Adjust…", "解锁并清除上色": "Unlock & Clear", "撤销": "Undo", "重做": "Redo", "清除本层手绘": "Clear Band Paint", "这一层的颜色": "Colors in This Band", "+ 颜色": "+ Color", "导入自动": "Import Auto", "文字": "Text", "字体": "Font", "载入字体文件…": "Load Font…", "换行方式": "Line Break", "手动": "Manual", "自动": "Auto", "前景色": "Foreground", "调色板：全部 63 色": "Palette: all 63", "黑白灰": "Grayscale", "免费色": "Free Colors", "付费色": "Paid Colors", "背景色": "Background", "灰度级数": "Gray Levels", "1 级": "1 Level", "2 级": "2 Levels", "3 级": "3 Levels", "4 级": "4 Levels", "6 级": "6 Levels", "8 级": "8 Levels", "16 级": "16 Levels", "超采样": "Supersampling", "导出放大倍数": "Export Scale", "下载 PNG": "Download PNG", "复位": "Reset", "应用": "Apply", "删除这个颜色": "Delete Color", "完成": "Done", "1x": "1x", "4x": "4x", "8x": "8x", "中文": "Chinese", "像素图": "Pixels", "凸包投影": "Hull Projection", "只看当前层": "Current Band Only", "图层": "Layers", "字号": "Font Size", "强度": "Strength", "扰动强度": "Perturbation", "投影走 Lab": "Project in Lab", "权重截断": "Weight Cutoff", "橡皮": "Eraser", "混合跨度上限": "Mix Span Limit", "画笔": "Brush", "行距": "Line Height", "调色板": "Palette", "跨层涂": "Cross-band Paint", "轮": "Rounds", "边缘保护阈值": "Edge Guard Threshold", "边缘阈值": "Edge Threshold", "线稿": "Linework", "暗线": "Dark line", "亮线": "Light line", "清理": "Clean", "原样": "Raw", "透明背景": "Transparent BG", "面内精修": "In-face Refine", "颜色限制在调色板内": "Clamp to Palette", "高亮当前色": "Highlight Current"};
+const I18N_EN = {"图像抖动": "Image Dither", "汉字像素图": "Text Pixels", "图像": "Image", "输出尺寸": "Output Size", "抖动方法": "Dither Method", "分层投影混色": "Layered Projection", "直接投影": "Direct Project", "重心混合": "Barycentric Mix", "有序抖动": "Ordered Dither", "误差扩散": "Error Diffusion", "色彩空间": "Color Space", "阈值矩阵": "Threshold Matrix", "扩散核": "Diffusion Kernel", "层数": "Bands", "每层色数": "Colors / Band", "每色用几个板内色混合": "Palette Colors / Mix", "4 色": "4 Colors", "3 色": "3 Colors", "2 色": "2 Colors", "分层依据": "Band Split", "绝对明度": "Absolute Luma", "自适应等频": "Adaptive Quantile", "线稿保护": "Line Keep", "关": "Off", "弱": "Weak", "中": "Medium", "强": "Strong", "整片暗部": "Solid Dark", "线稿清理": "Line Cleanup", "开": "On", "全选": "Select All", "全不选": "Select None", "选免费": "Free Only", "选付费": "Paid Only", "成品": "Result", "原色": "Source", "投影色": "Projection", "抖动色": "Dithered", "适应": "Fit", "进入分层编辑器": "Open Editor", "退出编辑器": "Close Editor", "处理": "Process", "下载结果": "Download", "阈值…": "Threshold…", "色阶": "Levels", "调整…": "Adjust…", "解锁并清除上色": "Unlock & Clear", "撤销": "Undo", "重做": "Redo", "清除本层手绘": "Clear Band Paint", "这一层的颜色": "Colors in This Band", "+ 颜色": "+ Color", "导入自动": "Import Auto", "文字": "Text", "字体": "Font", "载入字体文件…": "Load Font…", "换行方式": "Line Break", "手动": "Manual", "自动": "Auto", "前景色": "Foreground", "调色板：全部 63 色": "Palette: all 63", "黑白灰": "Grayscale", "免费色": "Free Colors", "付费色": "Paid Colors", "背景色": "Background", "灰度级数": "Gray Levels", "1 级": "1 Level", "2 级": "2 Levels", "3 级": "3 Levels", "4 级": "4 Levels", "6 级": "6 Levels", "8 级": "8 Levels", "16 级": "16 Levels", "超采样": "Supersampling", "导出放大倍数": "Export Scale", "下载 PNG": "Download PNG", "复位": "Reset", "应用": "Apply", "删除这个颜色": "Delete Color", "完成": "Done", "1x": "1x", "4x": "4x", "8x": "8x", "中文": "Chinese", "像素图": "Pixels", "凸包投影": "Hull Projection", "只看当前层": "Current Band Only", "图层": "Layers", "字号": "Font Size", "强度": "Strength", "扰动强度": "Perturbation", "投影走 Lab": "Project in Lab", "权重截断": "Weight Cutoff", "橡皮": "Eraser", "混合跨度上限": "Mix Span Limit", "画笔": "Brush", "行距": "Line Height", "调色板": "Palette", "跨层涂": "Cross-band Paint", "轮": "Rounds", "边缘保护阈值": "Edge Guard Threshold", "边缘阈值": "Edge Threshold", "线稿": "Linework", "暗线": "Dark line", "亮线": "Light line", "清理": "Clean", "原样": "Raw", "透明背景": "Transparent BG", "面内精修": "In-face Refine", "颜色限制在调色板内": "Clamp to Palette", "高亮当前色": "Highlight Current","自动选网格": "Auto grid","网格简化倾向": "Grid simplify"};
 let LANG = 'zh';
 function t(s) { return LANG === 'en' ? (I18N_EN[s] || s) : s; }
 function applyLang(lang, save) {

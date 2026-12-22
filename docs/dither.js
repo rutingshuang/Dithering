@@ -1294,21 +1294,118 @@ function lineRespMap(orig, tw, th) {
 // 1 像素骨架摊成 1~2 格宽，再收一次才能稳定在单格。降采样用 OR 而不是平均，
 // 所以线不会因为取样而变淡或加粗。对角保持 8-连通（不做四邻域补点，补点要
 // 每个转折多占一格，线会明显变粗）。
+// 路径重采样：把原分辨率 1px 骨架当成一条条路径走（度≠2 的像素是端点/分叉），
+// 沿路径每跨约 1 个目标格取一个点，点与点之间用 8 连通直线插值。输出天然 1px 宽，
+// 不再有 OR 采样「格子角上多点亮相邻格」造成的假粗线（2×2 满块 / 十字 / 震荡）。
+function skeletonRaster(hi, ow, oh, tw, th) {
+  const n = ow * oh;
+  const deg = new Uint8Array(n);
+  for (let y = 0; y < oh; y++) {
+    for (let x = 0; x < ow; x++) {
+      const i = y * ow + x;
+      if (!hi[i]) continue;
+      let d = 0;
+      for (let k = 0; k < 8; k++) {
+        const yy = y + NB8[k][0], xx = x + NB8[k][1];
+        if (yy < 0 || yy >= oh || xx < 0 || xx >= ow) continue;
+        if (hi[yy * ow + xx]) d++;
+      }
+      deg[i] = d;
+    }
+  }
+  const out = new Uint8Array(tw * th);
+  const fx = tw / ow, fy = th / oh;
+  const visited = new Uint8Array(n);
+
+  const emitLine = (x0, y0, x1, y1) => {
+    const dx = x1 - x0, dy = y1 - y0;
+    const st = Math.max(Math.abs(dx), Math.abs(dy));
+    if (st === 0) { out[y0 * tw + x0] = 1; return; }
+    for (let s = 0; s <= st; s++) {
+      const x = x0 + Math.round(dx * s / st), y = y0 + Math.round(dy * s / st);
+      out[y * tw + x] = 1;
+    }
+  };
+
+  // path：原分辨率像素下标的有序序列
+  const drawPath = (path) => {
+    let px = -1, py = -1, lx = 0, ly = 0;   // 上一个取点的整格坐标 + 连续坐标
+    for (let t = 0; t < path.length; t++) {
+      const i = path[t];
+      const x = i % ow, y = (i / ow) | 0;
+      const X = (x + 0.5) * fx, Y = (y + 0.5) * fy;
+      const cx = Math.min(tw - 1, Math.max(0, Math.floor(X)));
+      const cy = Math.min(th - 1, Math.max(0, Math.floor(Y)));
+      if (px < 0) { px = cx; py = cy; lx = X; ly = Y; continue; }
+      if (t === path.length - 1 || Math.hypot(X - lx, Y - ly) >= 1) {
+        emitLine(px, py, cx, cy);
+        px = cx; py = cy; lx = X; ly = Y;
+      }
+    }
+    if (px >= 0) out[py * tw + px] = 1;
+  };
+
+  const walkFrom = (start, first) => {
+    const path = [start];
+    let prev = start, cur = first;
+    for (let guard = 0; guard < n; guard++) {
+      path.push(cur);
+      visited[cur] = 1;
+      if (deg[cur] !== 2) break;              // 到达端点 / 分叉
+      const cy = (cur / ow) | 0, cx = cur % ow;
+      let nxt = -1;
+      for (let k = 0; k < 8; k++) {
+        const yy = cy + NB8[k][0], xx = cx + NB8[k][1];
+        if (yy < 0 || yy >= oh || xx < 0 || xx >= ow) continue;
+        const q = yy * ow + xx;
+        if (q !== prev && hi[q]) { nxt = q; break; }
+      }
+      if (nxt < 0) break;
+      if (nxt === start) { path.push(start); break; }   // 闭环
+      prev = cur; cur = nxt;
+    }
+    drawPath(path);
+  };
+
+  // 端点 / 分叉出发的路径
+  for (let i = 0; i < n; i++) {
+    if (!hi[i] || deg[i] === 2 || visited[i]) continue;
+    visited[i] = 1;
+    if (deg[i] === 0) { drawPath([i]); continue; }
+    const y = (i / ow) | 0, x = i % ow;
+    for (let k = 0; k < 8; k++) {
+      const yy = y + NB8[k][0], xx = x + NB8[k][1];
+      if (yy < 0 || yy >= oh || xx < 0 || xx >= ow) continue;
+      const q = yy * ow + xx;
+      if (hi[q] && !visited[q]) walkFrom(i, q);
+    }
+  }
+  // 剩下的全是纯环（度 2）
+  for (let i = 0; i < n; i++) {
+    if (!hi[i] || visited[i]) continue;
+    const y = (i / ow) | 0, x = i % ow;
+    let first = -1;
+    for (let k = 0; k < 8; k++) {
+      const yy = y + NB8[k][0], xx = x + NB8[k][1];
+      if (yy < 0 || yy >= oh || xx < 0 || xx >= ow) continue;
+      const q = yy * ow + xx;
+      if (hi[q]) { first = q; break; }
+    }
+    if (first < 0) { visited[i] = 1; drawPath([i]); continue; }
+    visited[i] = 1;
+    walkFrom(i, first);
+  }
+  return out;
+}
+
 function lineMaskAtHiRes(lm, thr, tw, th) {
   const ow = lm.ow, oh = lm.oh, n0 = ow * oh;
   const hi = new Uint8Array(n0);
   for (let i = 0; i < n0; i++) hi[i] = (lm.hiResp[i] >= thr) ? 1 : 0;
   const cleaned = cleanLineMask(hi, ow, oh);
-  const out = new Uint8Array(tw * th);
-  const fx = ow / tw, fy = oh / th;
-  for (let y = 0; y < oh; y++) {
-    const ty = Math.min(th - 1, (y / fy) | 0);
-    for (let x = 0; x < ow; x++) {
-      if (!cleaned[y * ow + x]) continue;
-      out[ty * tw + Math.min(tw - 1, (x / fx) | 0)] = 1;
-    }
-  }
-  return thinMask(out, tw, th, 60);
+  // OR 采样 + 降采样后再 thin 会把 1px 骨架在格子角上放大成 2~3 格宽的假粗线
+  // （2×2 满块 / 十字 / 上下单格震荡）。改成沿骨架路径重采样：天然 1px 8 连通。
+  return skeletonRaster(cleaned, ow, oh, tw, th);
 }
 
 // 整图二维误差扩散。结果只作为「ed 方法」像素的贴图来源：
